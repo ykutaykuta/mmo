@@ -9,13 +9,13 @@ import uuid
 from collections.abc import Callable
 from enum import IntEnum
 from logging.handlers import TimedRotatingFileHandler
+from os import PathLike
 from pathlib import Path
 from typing import List, Tuple
 
-from Crypto.PublicKey import RSA, ECC
-
 import av
 import srt
+from Crypto.PublicKey import RSA
 from PyQt6.QtCore import Qt, QEvent, QThread, QObject, QPoint, QStandardPaths
 from PyQt6.QtGui import QFont, QIcon, QPainter
 from PyQt6.QtWidgets import QTreeWidget, QFileDialog, QTreeWidgetItem, QLabel, QVBoxLayout, QDialog, \
@@ -105,7 +105,7 @@ def create_file_path(dir_path: Path, file_name: str) -> Path:
     return ret
 
 
-def av_get_duration(file_path: str) -> float:
+def av_get_duration(file_path: PathLike[str]) -> float:
     with av.open(file_path) as container:
         ret = container.duration / 1e6
     return ret
@@ -346,8 +346,10 @@ def create_key_pair(seed_str: str) -> Tuple[str, str]:
     public_key = key.public_key().export_key(format="PEM")
     return private_key, public_key
 
+
 def encode_message_to_b64(msg: str, key: RSA.RsaKey):
     pass
+
 
 def decode_massage_from_b64():
     pass

@@ -1,7 +1,7 @@
 import sys
 
 from PyQt6.QtCore import QRect
-from PyQt6.QtWidgets import QComboBox, QTextEdit, QWidget, QApplication, QMainWindow, QLineEdit
+from PyQt6.QtWidgets import QComboBox, QWidget, QApplication, QMainWindow, QLineEdit
 
 
 class UiXtts(QWidget):

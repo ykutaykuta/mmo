@@ -16,7 +16,7 @@ setup(
     version="0.1.0",
     description="Convert SRT file to audio file",
     options={"build_exe": build_exe_options},
-    executables=[{"script": "tool_srt2audio.py", "base": "gui"}],
+    executables=[{"script": "main_srt2audio.py", "base": "gui"}],
 )
 
-# command python setup_srt2audio.py build_exe
+# python setup_srt2audio.py build_exe

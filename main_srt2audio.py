@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
+
+sys.path.append(Path(__file__).parent.parent.resolve().__str__())
+
 import time
 from abc import ABC, abstractmethod, ABCMeta
 from datetime import datetime
 from enum import IntEnum
-from pathlib import Path
 from typing import List, Tuple, Callable
 
 import pycountry
@@ -17,10 +20,26 @@ from gtts import gTTS, gTTSError
 from srt import Subtitle
 
 from common import dialog_open_file, WorkerThread, ProgressDialog, gen_file_path, do_cmd_in_powershell, logger, \
-    create_tree_widget_item, dialog_open_folder, create_file_path
+    create_tree_widget_item, dialog_open_folder, create_file_path, av_get_duration, do_cmd
 from srt2audio.ui_gtts import UiGtts
 from srt2audio.ui_main import UiMain
 from srt2audio.ui_xtts import UiXtts
+
+
+class AudioShot:
+    def __init__(self, audio: Path, start_time: float, end_time: float):
+        self.audio = audio
+        self.start_time = start_time
+        self.end_time = end_time
+        self.tempo = av_get_duration(self.audio) / (self.end_time - self.start_time)
+
+    def change_speed(self, tempo: float):
+        out_file = gen_file_path(self.audio.parent, self.audio.suffix)
+        cmd = f'ffmpeg -i "{self.audio}" -filter:a "atempo={tempo}" "{out_file}" -y'
+        do_cmd(cmd)
+        self.tempo = 1.0
+        self.audio.unlink(missing_ok=True)
+        self.audio = out_file
 
 
 class QABCMeta(type(QObject), ABCMeta):
@@ -28,6 +47,8 @@ class QABCMeta(type(QObject), ABCMeta):
 
 
 class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
+
+
     progressChanged = pyqtSignal(int)
 
     FFMergeAudio = '"{ffmpeg}" -hwaccel auto -f lavfi -t {duration} -i anullsrc=channel_layout=mono:sample_rate=24000 {inpAudioFiles}' \
@@ -36,7 +57,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
 
     def __init__(self, parent: QObject = None):
         super().__init__(parent)
-        self._ffmpeg = Path.cwd().joinpath("assets/bins/ffmpeg.exe")
+        self._ffmpeg = "ffmpeg"
         self._log_callback: Callable = logger.debug
         self._progress: int = 0
         self.is_cancel: bool = False
@@ -73,7 +94,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
             subs: List[Subtitle] = list(generator)
         if len(subs) != 0:
             total_duration = subs[-1].end.total_seconds()
-            tmp_audio_files: List[Tuple[Path, float]] = []
+            shots: List[AudioShot] = []
             for sub in subs:
                 if self.is_cancel:
                     ret = False
@@ -81,17 +102,24 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
                 self.progress = round(sub.start.total_seconds() * 100 / total_duration)
                 self._log_callback(f"{sub.index}: {sub.content}")
                 tmp_file = gen_file_path(srt_file.parent, ".m4a")
-                tmp_audio_files.append((tmp_file, sub.start.total_seconds()))
                 if not self._do_tts(sub.content, tmp_file.__str__()):
                     ret = False
                     break
+                shots.append(AudioShot(tmp_file, sub.start.total_seconds(), sub.end.total_seconds()))
                 self.progress = round(sub.end.total_seconds() * 100 / total_duration)
 
             if ret:
+                tempo = 1.0
+                for shot in shots:
+                    if shot.tempo > tempo:
+                        tempo = shot.tempo
+                if tempo > 1.0:
+                    for shot in shots:
+                        shot.change_speed(tempo)
                 inp_audio_files = inp_audio_stream = inp_audio_delayed_stream = ""
-                for idx, file in enumerate(tmp_audio_files):
-                    start_time = int(file[1] * 1000)
-                    inp_audio_files += f'-i "{file[0]}" '
+                for idx, shot in enumerate(shots):
+                    start_time = int(shot.start_time * 1000)
+                    inp_audio_files += f'-i "{shot.audio}" '
                     inp_audio_stream += f'[{idx + 1}:a]adelay={start_time}|{start_time}[a{idx + 1}];'
                     inp_audio_delayed_stream += f'[a{idx + 1}]'
                 cmd = AbstractSrt2Audio.FFMergeAudio.format(
@@ -100,15 +128,15 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
                     inpAudioFiles=inp_audio_files,
                     inpAudioStream=inp_audio_stream,
                     inpAudioDelayedStream=inp_audio_delayed_stream,
-                    inputs=len(tmp_audio_files) + 1,
+                    inputs=len(shots) + 1,
                     outFile=audio_file
                 )
                 rc, out_str = do_cmd_in_powershell(cmd)
                 logger.debug(f"code: {rc}\n{out_str}")
                 ret = (rc == 0)
 
-            for file in tmp_audio_files:
-                file[0].unlink(missing_ok=True)
+            for shot in shots:
+                shot.audio.unlink(missing_ok=True)
         return ret
 
 
@@ -229,7 +257,7 @@ class MainWindow(QMainWindow):
             "Error message",
             QMessageBox.StandardButton.Ok
         )
-        self.progress_dialog: ProgressDialog = ProgressDialog()
+        self.progress_dialog: ProgressDialog = ProgressDialog(self)
         self.bg_thread: WorkerThread = WorkerThread(self.__bg_process)
 
         self.__connect_signal_slot()
@@ -254,6 +282,9 @@ class MainWindow(QMainWindow):
             cbb.addItem(voice, voice)
 
     def __connect_signal_slot(self):
+        self.__gtts.progressChanged.connect(self.progress_dialog.set_progress)
+        self.__xtts.progressChanged.connect(self.progress_dialog.set_progress)
+
         self.progress_dialog.cancel_btn.clicked.connect(self.__on_progress_dialog_cancel_btn_clicked)
         self.bg_thread.started.connect(self.__on_bg_thread_started)
         self.bg_thread.finished.connect(self.__on_bg_thread_finished)
