@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import logging
 import platform
-import random
 import subprocess
 import time
 import uuid
@@ -15,7 +17,8 @@ from typing import List, Tuple
 
 import av
 import srt
-from Crypto.PublicKey import RSA
+from Crypto.PublicKey import ECC
+from Crypto.Signature import eddsa
 from PyQt6.QtCore import Qt, QEvent, QThread, QObject, QPoint, QStandardPaths
 from PyQt6.QtGui import QFont, QIcon, QPainter
 from PyQt6.QtWidgets import QTreeWidget, QFileDialog, QTreeWidgetItem, QLabel, QVBoxLayout, QDialog, \
@@ -56,6 +59,7 @@ logger.addHandler(console_handler)
 logger.addHandler(file_handler)
 
 file_dialog_start_in = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+DEFAULT_DATETIME_FORMAT = "%Y-%b-%d %H:%M:%S"
 
 
 def do_cmd(cmd: str) -> Tuple[int, str]:
@@ -330,26 +334,24 @@ class YSlider(QSlider):
             painter.drawText(QPoint(pos - w // 2, h), val)
 
 
-class SeedRandom:
-    def __init__(self, seed: str):
-        self.rng = random.Random(seed)
-
-    def read(self, n) -> bytes:
-        # Return n random bytes
-        return bytes([self.rng.getrandbits(8) for _ in range(n)])
-
-
-def create_key_pair(seed_str: str) -> Tuple[str, str]:
-    rand = SeedRandom(seed_str)
-    key = RSA.generate(bits=256, randfunc=rand.read)
-    private_key = key.export_key(format="PEM", passphrase=seed_str)
-    public_key = key.public_key().export_key(format="PEM")
-    return private_key, public_key
-
-
-def encode_message_to_b64(msg: str, key: RSA.RsaKey):
-    pass
-
-
-def decode_massage_from_b64():
-    pass
+def ed25519_verify_message(key_str: str, origin_msg: str, signed_msg: str) -> bool:
+    """
+    verify the signature
+    :param key_str: string of public key in PEM format
+    :param origin_msg: origin message string
+    :param signed_msg: signed message string stored in base64
+    :return: true or false
+    """
+    try:
+        key = ECC.import_key(encoded=key_str, curve_name="ed25519")
+        verifier = eddsa.new(key, mode="rfc8032")
+        origin_bytes = hashlib.sha512(origin_msg.encode("utf-8"))
+        signed_bytes = base64.b64decode(signed_msg)
+        verifier.verify(origin_bytes.digest(), signed_bytes)
+        return True
+    except binascii.Error:
+        return False
+    except TypeError:
+        return False
+    except ValueError:
+        return False

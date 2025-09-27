@@ -1,33 +1,37 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
-
-sys.path.append(Path(__file__).parent.parent.resolve().__str__())
-
 import time
+import uuid
 from abc import ABC, abstractmethod, ABCMeta
 from datetime import datetime
 from enum import IntEnum
-from typing import List, Tuple, Callable
+from pathlib import Path
+from typing import List, Callable
 
 import pycountry
 import requests
 import srt
-from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication, QMessageBox, QMainWindow, QTreeWidgetItem, QTreeWidgetItemIterator, QComboBox
+from PyQt6.QtCore import QObject, pyqtSignal, QSettings, Qt
+from PyQt6.QtWidgets import QApplication, QMessageBox, QMainWindow, QTreeWidgetItem, QTreeWidgetItemIterator, QComboBox, QInputDialog, QLayout
 from gtts import gTTS, gTTSError
 from srt import Subtitle
 
 from common import dialog_open_file, WorkerThread, ProgressDialog, gen_file_path, do_cmd_in_powershell, logger, \
-    create_tree_widget_item, dialog_open_folder, create_file_path, av_get_duration, do_cmd
+    create_tree_widget_item, dialog_open_folder, create_file_path, av_get_duration, do_cmd, ed25519_verify_message, curr_dir
 from srt2audio.ui_gtts import UiGtts
 from srt2audio.ui_main import UiMain
 from srt2audio.ui_xtts import UiXtts
 
+PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAipjPLzdP23bFdopjuM4X5zuFjwSc++4TFAIWawBXNCA=
+-----END PUBLIC KEY-----"""
+
+GUID = "F93B6C81-CBFB-4F6F-9319-DEA055BE9C41"
+
 
 class AudioShot:
-    def __init__(self, audio: Path, start_time: float, end_time: float):
+    def __init__(self, audio: Path, start_time: float = 0.0, end_time: float = 1.0):
         self.audio = audio
         self.start_time = start_time
         self.end_time = end_time
@@ -47,8 +51,6 @@ class QABCMeta(type(QObject), ABCMeta):
 
 
 class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
-
-
     progressChanged = pyqtSignal(int)
 
     FFMergeAudio = '"{ffmpeg}" -hwaccel auto -f lavfi -t {duration} -i anullsrc=channel_layout=mono:sample_rate=24000 {inpAudioFiles}' \
@@ -65,6 +67,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
         self.lang: str | None = None
         self.avail_voices: List[str] = []
         self.voice: str | None = None
+        self.suffix = ".wav"
 
     @property
     def progress(self):
@@ -86,6 +89,46 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
     def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
         pass
 
+    def process_txt_to_audio(self, txt_file: Path, audio_file: Path) -> bool:
+        ret = True
+        self.is_cancel = False
+        with open(txt_file, "r", encoding="utf-8") as f:
+            data = f.read().strip()
+        if len(data) != 0:
+            total_len = len(data)
+            progress_len = 0
+            tokens = data.split(".")
+            shots: List[AudioShot] = []
+            for token in tokens:
+                if self.is_cancel:
+                    ret = False
+                    break
+                token = token.strip()
+                if len(token) == 0:
+                    continue
+                tmp_file = gen_file_path(txt_file.parent, self.suffix)
+                if not self._do_tts(token, tmp_file.__str__()):
+                    ret = False
+                    break
+                shots.append(AudioShot(tmp_file))
+                progress_len += len(token)
+                self.progress = round(progress_len * 100 / total_len)
+
+            if ret:
+                tmp_file = gen_file_path(curr_dir, ".txt")
+                with open(tmp_file, "w", encoding="utf-8") as f:
+                    for shot in shots:
+                        f.write(f"file '{shot.audio}'\n")
+                cmd = f'ffmpeg -f concat -safe 0 -i "{tmp_file}" -c copy "{audio_file}" -y'
+                rc, out_str = do_cmd_in_powershell(cmd)
+                logger.debug(f"code: {rc}\n{out_str}")
+                ret = (rc == 0)
+                tmp_file.unlink(missing_ok=True)
+
+            for shot in shots:
+                shot.audio.unlink(missing_ok=True)
+        return ret
+
     def process_srt_to_audio(self, srt_file: Path, audio_file: Path) -> bool:
         ret = True
         self.is_cancel = False
@@ -100,8 +143,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
                     ret = False
                     break
                 self.progress = round(sub.start.total_seconds() * 100 / total_duration)
-                self._log_callback(f"{sub.index}: {sub.content}")
-                tmp_file = gen_file_path(srt_file.parent, ".m4a")
+                tmp_file = gen_file_path(srt_file.parent, self.suffix)
                 if not self._do_tts(sub.content, tmp_file.__str__()):
                     ret = False
                     break
@@ -145,6 +187,7 @@ class SrtToAudioGTTS(AbstractSrt2Audio):
         super().__init__(parent=parent)
         self.avail_langs = ["vi", "en", 'zh']
         self.avail_voices = ["google"]
+        self.suffix = ".mp3"
 
     def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
         ret = True
@@ -163,6 +206,7 @@ class SrtToAudioXTTS(AbstractSrt2Audio):
     def __init__(self, parent: QObject = None):
         super().__init__(parent=parent)
         self.server = ""
+        self.suffix = ".wav"
 
     def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
         ret = True
@@ -210,24 +254,11 @@ class SrtToAudioXTTS(AbstractSrt2Audio):
             logger.debug(f"Failed to decode JSON from the response {e}")
         return ret
 
-    @staticmethod
-    def do_api_tts(text: str, server_url: str) -> bool:
-        ret = []
-        try:
-            response = requests.get(f"{server_url}/tts/xtts/voice")
-            response.raise_for_status()
-            data_dict = response.json()
-            ret = data_dict["voice"]
-        except requests.exceptions.RequestException as e:
-            logger.debug(f"An error occurred: {e}")
-        except requests.exceptions.JSONDecodeError as e:
-            logger.debug(f"Failed to decode JSON from the response {e}")
-        return ret
-
 
 class TreeItemType(IntEnum):
     FOLDER = QTreeWidgetItem.ItemType.UserType + 1
-    FILE = QTreeWidgetItem.ItemType.UserType + 2
+    SRT_FILE = QTreeWidgetItem.ItemType.UserType + 2
+    TXT_FILE = QTreeWidgetItem.ItemType.UserType + 3
 
 
 class MainWindow(QMainWindow):
@@ -351,7 +382,7 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
 
     def __on_btn_add_file_clicked(self):
-        files = dialog_open_file(fil="SRT Files (*.srt)", multi_sel=True)
+        files = dialog_open_file(fil="Subtitle Files (*.srt *.txt)", multi_sel=True)
         for file in files:
             file_path = Path(file).resolve()
             parent_path = file_path.parent
@@ -361,9 +392,10 @@ class MainWindow(QMainWindow):
                 if parent_path.__str__() == item.text(0):
                     parent_item = item
                     break
+            item_type = TreeItemType.SRT_FILE if file_path.suffix.lower() == ".srt" else TreeItemType.TXT_FILE
             if parent_item is None:
                 parent_item = create_tree_widget_item(self.ui_main.treeview_input, parent_path.__str__(), TreeItemType.FOLDER)
-                create_tree_widget_item(parent_item, file_path.name, TreeItemType.FILE)
+                create_tree_widget_item(parent_item, file_path.name, item_type)
             else:
                 is_dup = False
                 for idx in range(parent_item.childCount()):
@@ -372,13 +404,14 @@ class MainWindow(QMainWindow):
                         is_dup = True
                         break
                 if not is_dup:
-                    create_tree_widget_item(parent_item, file_path.name, TreeItemType.FILE)
+                    create_tree_widget_item(parent_item, file_path.name, item_type)
             self.ui_main.treeview_input.expandItem(parent_item)
 
     def __on_btn_add_folder_clicked(self):
         folders = dialog_open_folder()
         for folder in folders:
-            files = list(Path(folder).resolve().glob(pattern="*.srt", case_sensitive=False))
+            folder_path = Path(folder).resolve()
+            files = list(folder_path.glob(pattern="*.srt", case_sensitive=False)) + list(folder_path.glob(pattern="*.txt", case_sensitive=False))
             if 0 == len(files):
                 continue
             parent_item: QTreeWidgetItem | None = None
@@ -393,7 +426,8 @@ class MainWindow(QMainWindow):
             for file in files:
                 if file.__str__() in added_files:
                     continue
-                create_tree_widget_item(parent_item, file.__str__(), TreeItemType.FILE)
+                item_type = TreeItemType.SRT_FILE if file.suffix.lower() == ".srt" else TreeItemType.TXT_FILE
+                create_tree_widget_item(parent_item, file.__str__(), item_type)
             self.ui_main.treeview_input.expandItem(parent_item)
 
     def __on_btn_output_clicked(self):
@@ -425,18 +459,29 @@ class MainWindow(QMainWindow):
     def __bg_process(self):
         tts_backend: AbstractSrt2Audio = self.ui_main.cbb_tts.currentData()
         srt_files: List[Path] = []
+        txt_files: List[Path] = []
         it = QTreeWidgetItemIterator(self.ui_main.treeview_input)
         while it.value():
             item = it.value()
-            if item.type() == TreeItemType.FILE:
+            if item.type() == TreeItemType.SRT_FILE:
                 srt_files.append(Path(item.parent().text(0)).joinpath(item.text(0)))
+            elif item.type() == TreeItemType.TXT_FILE:
+                txt_files.append(Path(item.parent().text(0)).joinpath(item.text(0)))
             it += 1
+
         out_path = Path(self.ui_main.txt_output.toPlainText())
-        for idx, srt_file in enumerate(srt_files):
-            audio_file = create_file_path(out_path, f"{srt_file.stem}.m4a")
+        total_files = len(srt_files) + len(txt_files)
+        idx = 1
+        for srt_file in srt_files:
+            audio_file = create_file_path(out_path, f"{srt_file.stem}{tts_backend.suffix}")
             self.__add_log(f"Process: {srt_file} --> {audio_file}")
-            self.progress_dialog.set_content(f"[{idx + 1}/{len(srt_files)}]\n{srt_file}")
+            self.progress_dialog.set_content(f"[{idx}/{total_files}]\n{srt_file}")
             tts_backend.process_srt_to_audio(srt_file, audio_file)
+        for txt_file in txt_files:
+            audio_file = create_file_path(out_path, f"{txt_file.stem}{tts_backend.suffix}")
+            self.__add_log(f"Process: {txt_file} --> {audio_file}")
+            self.progress_dialog.set_content(f"[{idx}/{total_files}]\n{txt_file}")
+            tts_backend.process_txt_to_audio(txt_file, audio_file)
 
     def __on_tree_item_clicked(self, item: QTreeWidgetItem, column: int):
         if column == 1:
@@ -448,8 +493,49 @@ class MainWindow(QMainWindow):
                 parent_item.removeChild(item)
 
 
+class LicenseInputDialog(QInputDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(800, 200)
+        self.setWindowTitle("Srt2Audio")
+        self.setLabelText("User ID")
+        self.setOkButtonText("OK")
+        self.setCancelButtonText("Cancel")
+
+
 def main() -> int:
     app = QApplication(sys.argv)
+
+    setting = QSettings("config.ini", QSettings.Format.IniFormat)
+
+    if setting.value("application/app_name") is None:
+        setting.setValue("application/app_name", "srt2audio")
+    app_name = setting.value("application/app_name")
+
+    if setting.value("application/guid") is None:
+        setting.setValue("application/guid", GUID)
+    guid = setting.value("application/guid")
+
+    if setting.value("application/user_id") is None:
+        setting.setValue("application/user_id", uuid.getnode())
+    user_id = setting.value("application/user_id")
+
+    fingerprint = uuid.getnode()
+    license_key = f"{app_name}|{fingerprint}"
+
+    license_dialog = LicenseInputDialog()
+    license_dialog.layout().setSizeConstraint(QLayout.SizeConstraint.SetDefaultConstraint)
+    while not ed25519_verify_message(PUBLIC_KEY, license_key, user_id):
+        mb = QMessageBox(QMessageBox.Icon.Critical, license_dialog.windowTitle(), f"User ID is invalid: {user_id}", QMessageBox.StandardButton.Ok)
+        mb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        mb.exec()
+        if license_dialog.exec() == QInputDialog.DialogCode.Accepted:
+            user_id = license_dialog.textValue()
+            setting.setValue("application/user_id", user_id)
+        else:
+            setting.setValue("application/user_id", uuid.getnode())
+            return 1
+
     window = MainWindow()
     window.show()
     return app.exec()
