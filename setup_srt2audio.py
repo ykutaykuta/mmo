@@ -18,7 +18,7 @@ setup(
         "build_exe": build_exe_options,
         "bdist_msi": build_msi_options,
     },
-    executables=[{"script": "main_srt2audio.py", "base": "gui"}],
+    executables=[{"script": "tool_srt2audio.py", "base": "gui"}],
 )
 
 # python setup_srt2audio.py build_exe
