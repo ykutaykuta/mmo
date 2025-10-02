@@ -55,7 +55,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
 
     FFMergeAudio = '"{ffmpeg}" -hwaccel auto -f lavfi -t {duration} -i anullsrc=channel_layout=mono:sample_rate=24000 {inpAudioFiles}' \
                    '-filter_complex "{inpAudioStream}[0:a]{inpAudioDelayedStream}amix=inputs={inputs}:dropout_transition=0:normalize=0[a]" ' \
-                   '-map "[a]" -c:a aac -ac 2 "{outFile}" -y'
+                   '-map "[a]" -c:a {codec} -ac 2 "{outFile}" -y'
 
     def __init__(self, parent: QObject = None):
         super().__init__(parent)
@@ -68,6 +68,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
         self.avail_voices: List[str] = []
         self.voice: str | None = None
         self.suffix = ".wav"
+        self.codec = "pcm_s32le"
 
     @property
     def progress(self):
@@ -171,6 +172,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
                     inpAudioStream=inp_audio_stream,
                     inpAudioDelayedStream=inp_audio_delayed_stream,
                     inputs=len(shots) + 1,
+                    codec=self.codec,
                     outFile=audio_file
                 )
                 rc, out_str = do_cmd_in_powershell(cmd)
@@ -188,6 +190,7 @@ class SrtToAudioGTTS(AbstractSrt2Audio):
         self.avail_langs = ["vi", "en", 'zh']
         self.avail_voices = ["google"]
         self.suffix = ".mp3"
+        self.codec = "mp3"
 
     def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
         ret = True
@@ -207,6 +210,7 @@ class SrtToAudioXTTS(AbstractSrt2Audio):
         super().__init__(parent=parent)
         self.server = ""
         self.suffix = ".wav"
+        self.codec = "pcm_s32le"
 
     def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
         ret = True
