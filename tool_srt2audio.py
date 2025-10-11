@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import math
 import sys
 import time
 import uuid
@@ -7,18 +9,23 @@ from abc import ABC, abstractmethod, ABCMeta
 from datetime import datetime
 from enum import IntEnum
 from pathlib import Path
-from typing import List, Callable
+from typing import List, Callable, Optional
 
+import librosa
+import numpy as np
+import numpy.typing as npt
 import pycountry
 import requests
+import soundfile as sf
 import srt
 from PyQt6.QtCore import QObject, pyqtSignal, QSettings, Qt
 from PyQt6.QtWidgets import QApplication, QMessageBox, QMainWindow, QTreeWidgetItem, QTreeWidgetItemIterator, QComboBox, QInputDialog, QLayout
 from gtts import gTTS, gTTSError
+from pydub import AudioSegment
 from srt import Subtitle
 
-from common import dialog_open_file, WorkerThread, ProgressDialog, gen_file_path, do_cmd_in_powershell, logger, \
-    create_tree_widget_item, dialog_open_folder, create_file_path, av_get_duration, do_cmd, ed25519_verify_message, curr_dir
+from common import dialog_open_file, WorkerThread, ProgressDialog, logger, \
+    create_tree_widget_item, dialog_open_folder, create_file_path, ed25519_verify_message
 from srt2audio.ui_gtts import UiGtts
 from srt2audio.ui_main import UiMain
 from srt2audio.ui_xtts import UiXtts
@@ -29,21 +36,18 @@ MCowBQYDK2VwAyEAipjPLzdP23bFdopjuM4X5zuFjwSc++4TFAIWawBXNCA=
 
 GUID = "F93B6C81-CBFB-4F6F-9319-DEA055BE9C41"
 
+SR = 24000
+
 
 class AudioShot:
-    def __init__(self, audio: Path, start_time: float = 0.0, end_time: float = 1.0):
-        self.audio = audio
-        self.start_time = start_time
-        self.end_time = end_time
-        self.tempo = av_get_duration(self.audio) / (self.end_time - self.start_time)
-
-    def change_speed(self, tempo: float):
-        out_file = gen_file_path(self.audio.parent, self.audio.suffix)
-        cmd = f'ffmpeg -i "{self.audio}" -filter:a "atempo={tempo}" "{out_file}" -y'
-        do_cmd(cmd)
-        self.tempo = 1.0
-        self.audio.unlink(missing_ok=True)
-        self.audio = out_file
+    def __init__(self, samples: npt.NDArray, start: float = -1, end: float = -1):
+        self.samples = samples
+        self.start = start
+        self.end = end
+        self.real_duration = samples.shape[0] / SR
+        if self.start > 0 and self.real_duration > self.end - self.start:
+            rate = self.real_duration / (self.end - self.start)
+            self.samples = librosa.effects.time_stretch(self.samples, rate=rate)
 
 
 class QABCMeta(type(QObject), ABCMeta):
@@ -53,13 +57,8 @@ class QABCMeta(type(QObject), ABCMeta):
 class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
     progressChanged = pyqtSignal(int)
 
-    FFMergeAudio = '"{ffmpeg}" -hwaccel auto -f lavfi -t {duration} -i anullsrc=channel_layout=mono:sample_rate=24000 {inpAudioFiles}' \
-                   '-filter_complex "{inpAudioStream}[0:a]{inpAudioDelayedStream}amix=inputs={inputs}:dropout_transition=0:normalize=0[a]" ' \
-                   '-map "[a]" -c:a {codec} -ac 2 "{outFile}" -y'
-
     def __init__(self, parent: QObject = None):
         super().__init__(parent)
-        self._ffmpeg = "ffmpeg"
         self._log_callback: Callable = logger.debug
         self._progress: int = 0
         self.is_cancel: bool = False
@@ -67,8 +66,6 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
         self.lang: str | None = None
         self.avail_voices: List[str] = []
         self.voice: str | None = None
-        self.suffix = ".wav"
-        self.codec = "pcm_s32le"
 
     @property
     def progress(self):
@@ -87,10 +84,10 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
             return False
 
     @abstractmethod
-    def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
+    def _do_tts(self, in_text: str) -> Optional[npt.NDArray]:
         pass
 
-    def process_txt_to_audio(self, txt_file: Path, audio_file: Path) -> bool:
+    def process_txt_to_audio(self, txt_file: Path, wave_file: Path) -> bool:
         ret = True
         self.is_cancel = False
         with open(txt_file, "r", encoding="utf-8") as f:
@@ -100,6 +97,7 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
             progress_len = 0
             tokens = data.split(".")
             shots: List[AudioShot] = []
+            nb_samples = 0
             for token in tokens:
                 if self.is_cancel:
                     ret = False
@@ -107,30 +105,25 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
                 token = token.strip()
                 if len(token) == 0:
                     continue
-                tmp_file = gen_file_path(txt_file.parent, self.suffix)
-                if not self._do_tts(token, tmp_file.__str__()):
+                samples = self._do_tts(token)
+                if samples is None:
                     ret = False
                     break
-                shots.append(AudioShot(tmp_file))
+                shots.append(AudioShot(samples))
+                nb_samples += samples.shape[0]
                 progress_len += len(token)
                 self.progress = round(progress_len * 100 / total_len)
 
             if ret:
-                tmp_file = gen_file_path(curr_dir, ".txt")
-                with open(tmp_file, "w", encoding="utf-8") as f:
-                    for shot in shots:
-                        f.write(f"file '{shot.audio}'\n")
-                cmd = f'ffmpeg -f concat -safe 0 -i "{tmp_file}" -c copy "{audio_file}" -y'
-                rc, out_str = do_cmd_in_powershell(cmd)
-                logger.debug(f"code: {rc}\n{out_str}")
-                ret = (rc == 0)
-                tmp_file.unlink(missing_ok=True)
-
-            for shot in shots:
-                shot.audio.unlink(missing_ok=True)
+                samples = np.zeros(shape=(nb_samples,), dtype=float)
+                indices = 0
+                for shot in shots:
+                    samples[indices:indices + shot.samples.shape[0]] += shot.samples
+                    indices += shot.samples.shape[0]
+                sf.write(wave_file, np.column_stack((samples, samples)), samplerate=SR, format='WAV', endian='LITTLE')
         return ret
 
-    def process_srt_to_audio(self, srt_file: Path, audio_file: Path) -> bool:
+    def process_srt_to_audio(self, srt_file: Path, wave_file: Path) -> bool:
         ret = True
         self.is_cancel = False
         with open(srt_file, "r", encoding="utf-8") as f:
@@ -139,48 +132,30 @@ class AbstractSrt2Audio(QObject, ABC, metaclass=QABCMeta):
         if len(subs) != 0:
             total_duration = subs[-1].end.total_seconds()
             shots: List[AudioShot] = []
+            max_end = 0
             for sub in subs:
                 if self.is_cancel:
                     ret = False
                     break
                 self.progress = round(sub.start.total_seconds() * 100 / total_duration)
-                tmp_file = gen_file_path(srt_file.parent, self.suffix)
-                if not self._do_tts(sub.content, tmp_file.__str__()):
+                samples = self._do_tts(sub.content)
+                if samples is None:
                     ret = False
                     break
-                shots.append(AudioShot(tmp_file, sub.start.total_seconds(), sub.end.total_seconds()))
+                start = sub.start.total_seconds()
+                end = sub.end.total_seconds()
+                shots.append(AudioShot(samples, start, end))
+                if max_end < end:
+                    max_end = end
                 self.progress = round(sub.end.total_seconds() * 100 / total_duration)
 
             if ret:
-                tempo = 1.0
+                nb_samples = math.ceil(max_end * SR) + 1  # add 1 for rounding
+                samples = np.zeros(shape=(nb_samples,), dtype=float)
                 for shot in shots:
-                    if shot.tempo > tempo:
-                        tempo = shot.tempo
-                if tempo > 1.0:
-                    for shot in shots:
-                        shot.change_speed(tempo)
-                inp_audio_files = inp_audio_stream = inp_audio_delayed_stream = ""
-                for idx, shot in enumerate(shots):
-                    start_time = int(shot.start_time * 1000)
-                    inp_audio_files += f'-i "{shot.audio}" '
-                    inp_audio_stream += f'[{idx + 1}:a]adelay={start_time}|{start_time}[a{idx + 1}];'
-                    inp_audio_delayed_stream += f'[a{idx + 1}]'
-                cmd = AbstractSrt2Audio.FFMergeAudio.format(
-                    ffmpeg=self._ffmpeg,
-                    duration=total_duration,
-                    inpAudioFiles=inp_audio_files,
-                    inpAudioStream=inp_audio_stream,
-                    inpAudioDelayedStream=inp_audio_delayed_stream,
-                    inputs=len(shots) + 1,
-                    codec=self.codec,
-                    outFile=audio_file
-                )
-                rc, out_str = do_cmd_in_powershell(cmd)
-                logger.debug(f"code: {rc}\n{out_str}")
-                ret = (rc == 0)
-
-            for shot in shots:
-                shot.audio.unlink(missing_ok=True)
+                    indices = round(shot.start * SR)
+                    samples[indices:indices + shot.samples.shape[0]] += shot.samples
+                sf.write(wave_file, np.column_stack((samples, samples)), samplerate=SR, format='WAV', endian='LITTLE')
         return ret
 
 
@@ -189,31 +164,37 @@ class SrtToAudioGTTS(AbstractSrt2Audio):
         super().__init__(parent=parent)
         self.avail_langs = ["vi", "en", 'zh']
         self.avail_voices = ["google"]
-        self.suffix = ".mp3"
-        self.codec = "mp3"
 
-    def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
-        ret = True
+    def _do_tts(self, in_text: str) -> Optional[npt.NDArray]:
+        samples = None
         audio_data = gTTS(in_text, lang=self.lang)
         audio_data.GOOGLE_TTS_MAX_CHARS = 200
         try:
-            audio_data.save(out_audio_file)
+            mp3_fp = io.BytesIO()
+            audio_data.write_to_fp(mp3_fp)
+            mp3_fp.seek(0)
+
+            # mp3 to wave
+            audio = AudioSegment.from_file(mp3_fp, format="mp3")
+            wav_fp = io.BytesIO()
+            audio.export(wav_fp, format="wav")
+            wav_fp.seek(0)
+
+            samples, _ = librosa.load(wav_fp, sr=SR, dtype=float)
             time.sleep(1)
         except gTTSError as e:
             self._log_callback(f"{e}")
-            ret = False
-        return ret
+
+        return samples
 
 
 class SrtToAudioXTTS(AbstractSrt2Audio):
     def __init__(self, parent: QObject = None):
         super().__init__(parent=parent)
         self.server = ""
-        self.suffix = ".wav"
-        self.codec = "pcm_s32le"
 
-    def _do_tts(self, in_text: str, out_audio_file: str) -> bool:
-        ret = True
+    def _do_tts(self, in_text: str) -> Optional[npt.NDArray]:
+        samples = None
         body = {
             "text": in_text,
             "voice": self.voice,
@@ -222,13 +203,11 @@ class SrtToAudioXTTS(AbstractSrt2Audio):
         try:
             response = requests.get(f"{self.server}/tts/xtts/inference", json=body, stream=True)
             response.raise_for_status()
-            with open(out_audio_file, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
+            wav_bytes = io.BytesIO(response.content)
+            samples, _ = librosa.load(wav_bytes, sr=SR, dtype=float)
         except requests.exceptions.RequestException as e:
-            ret = False
             logger.debug(f"Error downloading file: {e}")
-        return ret
+        return samples
 
     @staticmethod
     def do_api_lang(server_url: str) -> List[str]:
@@ -358,8 +337,6 @@ class MainWindow(QMainWindow):
 
     def __on_btn_setup_clicked(self):
         ui = self.ui_main.stk_tts.currentWidget()
-        print(ui.cbb_lang.currentIndex(), ui.cbb_lang.currentData())
-        print(ui.cbb_voice.currentIndex(), ui.cbb_voice.currentData())
         if ui.cbb_lang.currentIndex() == -1:
             self.msgBox.setText("Please select language")
             self.msgBox.exec()

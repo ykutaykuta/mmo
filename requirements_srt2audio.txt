@@ -6,3 +6,5 @@ av==15.1.0
 cx_Freeze==8.4.0
 pycountry==24.6.1
 pycryptodome==3.23.0
+librosa==0.11.0
+pydub==0.25.1
