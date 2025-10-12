@@ -19,6 +19,7 @@ class UiGtts(QWidget):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     main = QMainWindow()
+    main.setGeometry(QRect(800, 60, 470, 150))
     main.setCentralWidget(UiGtts())
     main.show()
     sys.exit(app.exec())
